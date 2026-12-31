@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using CityAssets.Api.DTOs.Auth;
 using CityAssets.Core.Entities;
 using CityAssets.Core.Interfaces;
@@ -19,6 +21,8 @@ public interface IAuthService
 {
     Task<LoginResult> LoginAsync(LoginRequest request, CancellationToken ct = default);
     Task<CurrentUserDto?> GetCurrentUserAsync(int userId, CancellationToken ct = default);
+    Task<string?> RequestPasswordResetAsync(ForgotPasswordRequest request, CancellationToken ct = default);
+    Task<bool> ResetPasswordAsync(ResetPasswordRequest request, CancellationToken ct = default);
 }
 
 public class AuthService : IAuthService
@@ -79,6 +83,77 @@ public class AuthService : IAuthService
             .FirstOrDefaultAsync(u => u.Id == userId, ct);
 
         return user is null ? null : ToDto(user);
+    }
+
+    public async Task<string?> RequestPasswordResetAsync(ForgotPasswordRequest request, CancellationToken ct = default)
+    {
+        var email = request.Email.Trim().ToLowerInvariant();
+
+        var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == email, ct);
+        if (user is null || !user.IsActive)
+        {
+            return null;
+        }
+
+        var now = DateTime.UtcNow;
+
+        // Invalidate any previous unused tokens for this user.
+        var activeTokens = await _db.PasswordResetTokens
+            .Where(t => t.UserId == user.Id && t.UsedAtUtc == null && t.ExpiresAtUtc > now)
+            .ToListAsync(ct);
+
+        foreach (var existing in activeTokens)
+        {
+            existing.UsedAtUtc = now;
+        }
+
+        var rawToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var tokenHash = ComputeSha256Hex(rawToken);
+
+        _db.PasswordResetTokens.Add(new PasswordResetToken
+        {
+            UserId = user.Id,
+            TokenHash = tokenHash,
+            ExpiresAtUtc = now.AddMinutes(15),
+            CreatedAtUtc = now
+        });
+
+        await _db.SaveChangesAsync(ct);
+
+        // Useful in development/demo before wiring an email provider.
+        return rawToken;
+    }
+
+    public async Task<bool> ResetPasswordAsync(ResetPasswordRequest request, CancellationToken ct = default)
+    {
+        var tokenHash = ComputeSha256Hex(request.Token.Trim());
+        var now = DateTime.UtcNow;
+
+        var resetToken = await _db.PasswordResetTokens
+            .Include(t => t.User)
+            .FirstOrDefaultAsync(t => t.TokenHash == tokenHash, ct);
+
+        if (resetToken is null || resetToken.UsedAtUtc is not null || resetToken.ExpiresAtUtc <= now)
+        {
+            return false;
+        }
+
+        if (!resetToken.User.IsActive)
+        {
+            return false;
+        }
+
+        resetToken.User.PasswordHash = _passwordHasher.Hash(request.NewPassword);
+        resetToken.UsedAtUtc = now;
+
+        await _db.SaveChangesAsync(ct);
+        return true;
+    }
+
+    private static string ComputeSha256Hex(string input)
+    {
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(input));
+        return Convert.ToHexString(bytes);
     }
 
     private static CurrentUserDto ToDto(User user) => new(

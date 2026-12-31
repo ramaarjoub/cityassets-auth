@@ -11,6 +11,7 @@ public class AppDbContext : DbContext
 
     public DbSet<Role> Roles => Set<Role>();
     public DbSet<User> Users => Set<User>();
+    public DbSet<PasswordResetToken> PasswordResetTokens => Set<PasswordResetToken>();
     public DbSet<District> Districts => Set<District>();
     public DbSet<AssetType> AssetTypes => Set<AssetType>();
     public DbSet<TechnicianSpecialty> TechnicianSpecialties => Set<TechnicianSpecialty>();

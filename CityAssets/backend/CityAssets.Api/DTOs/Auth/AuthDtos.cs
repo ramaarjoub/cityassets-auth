@@ -22,3 +22,18 @@ public record CurrentUserDto(
     string Role,
     int? DistrictId,
     string? DistrictName);
+
+public class ForgotPasswordRequest
+{
+    [Required, EmailAddress, MaxLength(256)]
+    public string Email { get; set; } = string.Empty;
+}
+
+public class ResetPasswordRequest
+{
+    [Required, MaxLength(256)]
+    public string Token { get; set; } = string.Empty;
+
+    [Required, MinLength(6), MaxLength(100)]
+    public string NewPassword { get; set; } = string.Empty;
+}
