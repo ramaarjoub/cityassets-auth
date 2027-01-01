@@ -1,10 +1,13 @@
 using System.Security.Cryptography;
 using System.Text;
 using CityAssets.Api.DTOs.Auth;
+using CityAssets.Core.Constants;
 using CityAssets.Core.Entities;
 using CityAssets.Core.Interfaces;
 using CityAssets.Infrastructure.Data;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 namespace CityAssets.Api.Services;
 
@@ -20,6 +23,7 @@ public record LoginResult(LoginStatus Status, LoginResponse? Response = null);
 public interface IAuthService
 {
     Task<LoginResult> LoginAsync(LoginRequest request, CancellationToken ct = default);
+    Task<ServiceResult<CurrentUserDto>> RegisterAsync(RegisterRequest request, CancellationToken ct = default);
     Task<CurrentUserDto?> GetCurrentUserAsync(int userId, CancellationToken ct = default);
     Task<string?> RequestPasswordResetAsync(ForgotPasswordRequest request, CancellationToken ct = default);
     Task<bool> ResetPasswordAsync(ResetPasswordRequest request, CancellationToken ct = default);
@@ -34,12 +38,21 @@ public class AuthService : IAuthService
     private readonly AppDbContext _db;
     private readonly IPasswordHasher _passwordHasher;
     private readonly ITokenService _tokenService;
+    private readonly ILogger<AuthService> _logger;
+    private readonly IHostEnvironment _env;
 
-    public AuthService(AppDbContext db, IPasswordHasher passwordHasher, ITokenService tokenService)
+    public AuthService(
+        AppDbContext db,
+        IPasswordHasher passwordHasher,
+        ITokenService tokenService,
+        ILogger<AuthService> logger,
+        IHostEnvironment env)
     {
         _db = db;
         _passwordHasher = passwordHasher;
         _tokenService = tokenService;
+        _logger = logger;
+        _env = env;
     }
 
     public async Task<LoginResult> LoginAsync(LoginRequest request, CancellationToken ct = default)
@@ -72,6 +85,50 @@ public class AuthService : IAuthService
 
         var (token, expiresAt) = _tokenService.CreateToken(user);
         return new LoginResult(LoginStatus.Success, new LoginResponse(token, expiresAt, ToDto(user)));
+    }
+
+    /// <summary>Register: a visitor creates an account. Everyone who registers by themselves is a Technician.</summary>
+    public async Task<ServiceResult<CurrentUserDto>> RegisterAsync(RegisterRequest request, CancellationToken ct = default)
+    {
+        // Emails are stored in lower case (database check constraint).
+        var email = request.Email.Trim().ToLowerInvariant();
+
+        // Duplicate email: rejected with a clear message.
+        if (await _db.Users.AnyAsync(u => u.Email == email, ct))
+        {
+            return ServiceResult<CurrentUserDto>.Fail(ServiceError.Conflict, $"A user with the email {email} already exists.");
+        }
+
+        var role = await _db.Roles.FirstOrDefaultAsync(r => r.Name == RoleNames.Technician, ct);
+        if (role is null)
+        {
+            return ServiceResult<CurrentUserDto>.Fail(ServiceError.Validation, "The Technician role does not exist.");
+        }
+
+        var user = new User
+        {
+            FullName = request.FullName.Trim(),
+            Email = email,
+            PhoneNumber = request.PhoneNumber.Trim(),
+            // The password is hashed before it is saved, and it is never returned.
+            PasswordHash = _passwordHasher.Hash(request.Password),
+            Role = role,
+            IsActive = true,
+            CreatedAt = DateTime.UtcNow,
+        };
+        _db.Users.Add(user);
+
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException ex) when (ex.IsUniqueViolation())
+        {
+            // Two people registered the same email at the same moment: the unique index catches it.
+            return ServiceResult<CurrentUserDto>.Fail(ServiceError.Conflict, $"A user with the email {email} already exists.");
+        }
+
+        return ServiceResult<CurrentUserDto>.Success(ToDto(user));
     }
 
     public async Task<CurrentUserDto?> GetCurrentUserAsync(int userId, CancellationToken ct = default)
@@ -119,6 +176,12 @@ public class AuthService : IAuthService
         });
 
         await _db.SaveChangesAsync(ct);
+
+        if (_env.IsDevelopment())
+        {
+            var resetUrl = $"http://localhost:4200/reset-password?token={Uri.EscapeDataString(rawToken)}";
+            _logger.LogInformation("DEV Password reset link: {ResetUrl} | Raw token: {Token}", resetUrl, rawToken);
+        }
 
         // Useful in development/demo before wiring an email provider.
         return rawToken;
